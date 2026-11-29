@@ -1,0 +1,950 @@
+---
+title: 'My YouTube Universe: What Turns a Viewer into a Subscriber?'
+author: "Samantha Mesa"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+## Approach
+
+For my final project, I want to ask what makes me more likely to subscribe to a YouTube channel. A second question, how soon after I begin watching I subscribe, could not be answered because I did not record the year I subscribed to each channel. I created the dataset manually from my own watch history. I recorded 119 channels, 61 of which I subscribed to and 58 of which I did not. For each channel, I jotted down its niche, format, video length, upload frequency, subscriber tier, number of videos, my personal rating, and the year I started watching or subscribing. I do all my work in R. I import and clean the data with tidyverse, standardizing categories, collapsing rare niches, building ordered factors, validating dates, and splitting multi-value fields into a separate keyword table. I next summarize the data in tables and analyze it using butterfly, ridgeline, alluvial, and heatmap plots. I run Wilcoxon and Fisher tests to compare subscribed and unsubscribed channels. I model the decision with logistic regression for the odds of subscribing with a sensitivity check on active channels only, and a random forest for a flexible comparison with models judged by repeated cross-validation. Ordinal regressions examine what predicts my ratings and how often I watch. The report has a built-in survival analysis of time from first watch to subscription. However, it only runs when the year I subscribed is available for each subscribed channel, so it is left for future work.
+
+## Potenial Challenges
+
+The small sample is the biggest challenge. Because there are around 119 channels, models can easily overfit, so I keep the number of predictors small, standardize them, and use cross-validation, treating the results as exploratory. There are only a handful of channels in several niches, so I have to group them as "Other," which is subjective. The data is self-reported and based on one person’s memory and watch history, so start years and ratings may be imperfect; many start years cluster around 2015 and 2016, and the results describe my habits rather than YouTube viewers in general. Another issue is selection bias: I briefly tried channels and dropped them, so these may be missing and limit the survival analysis. Channels are not entirely independent, with related channels such as Smosh, Sidemen, and Vanoss Crew members sharing audiences and content. The recently found channels had little time to convert to subscriptions, which I address with censoring and controlling for years known.  Finally, the data itself required careful cleaning, including inconsistent labels, a year column with two meanings, impossible dates, and practical modeling issues such as correlated predictors and proportional-odds and proportional-hazards assumptions.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 6, dpi = 150)
+
+# install.packages(c("tidyverse", "ggridges", "ggalluvial", "ggrepel", "gt", "gtsummary",
+#                    "survival", "ranger", "broom", "MASS"))  # once
+library(tidyverse)
+library(ggridges)    # ridgeline plots
+library(ggalluvial)  # alluvial / flow diagrams
+library(ggrepel)     # non-overlapping labels
+library(gt)          # formatted tables
+library(gtsummary)   # "Table 1" comparison tables
+library(survival)    # Kaplan-Meier and Cox models
+library(ranger)      # random forest
+library(broom)       # tidy model output
+
+CURRENT_YEAR <- 2026
+raw_path     <- "My YouTube Universe_ Creator Tracker.csv"   # edit if your file name differs
+
+# Shared look
+col_sub <- "#FF0000"   # YouTube red   = subscribed
+col_not <- "#282828"   # YouTube dark  = not subscribed
+pal     <- c("Subscribed" = col_sub, "Not subscribed" = col_not)
+
+# Categorical palette for niches (YouTube red, dark, and link blue, with "Other" in gray)
+niche_pal <- c("#FF0000", "#282828", "#065FD4", "#F2B400", "#1E8E3E",
+               "#8E24AA", "#00A5B5", "#8D5B3E", "#9AA0A6", "#E91E63", "#5F6368", "#FB8C00")
+
+theme_set(theme_minimal(base_size = 12) +
+            theme(plot.title = element_text(face = "bold"),
+                  panel.grid.minor = element_blank(),
+                  legend.position = "top"))
+
+set.seed(42)
+```
+
+# Data Import and Cleaning
+
+## Import
+
+```{r import}
+raw <- read_csv(raw_path, show_col_types = FALSE)
+cat("Rows:", nrow(raw), "| Columns:", ncol(raw), "\n")
+glimpse(raw)
+```
+
+## Rename, trim, and name the year columns
+
+```{r clean-years}
+YUCT <- raw %>%
+  rename(
+    Personal_Rating       = any_of("Perosnal_rating"),
+    Watch_Status          = any_of("Watch_Statue"),
+    Year_Started_Watching = any_of("Year_Discoverer")
+  ) %>%
+  mutate(across(where(is.character), str_squish))
+
+if (!"Year_Subscribed" %in% names(YUCT)) YUCT$Year_Subscribed <- NA_integer_
+
+YUCT <- YUCT %>%
+  mutate(
+    Year_Started_Watching   = as.integer(Year_Started_Watching),
+    Year_Subscribed         = if_else(Subscribed, as.integer(Year_Subscribed), NA_integer_),
+    Subscription_Year_Known = Subscribed & !is.na(Year_Subscribed)
+  )
+```
+
+## Standardize categories
+
+```{r clean-categories}
+YUCT <- YUCT %>%
+  mutate(
+    Watch_Status     = str_to_title(Watch_Status),
+    Upload_Frequency = str_to_title(Upload_Frequency),
+
+    # Merge near-duplicate niche labels, then collapse rare niches (< 5 channels)
+    Primary_Niche = if_else(Primary_Niche == "Animation / Fiction", "Animation", Primary_Niche),
+    Niche_Grouped = fct_lump_min(factor(Primary_Niche), min = 5, other_level = "Other"),
+
+    # Format: standardize labels and flag multi-value cells
+    Primary_Format = str_replace(Primary_Format, "^Shorts", "Short-form"),
+    Has_Short_Form = str_detect(Primary_Format, "Short-form"),
+    Has_Livestream = str_detect(Primary_Format, "Livestream"),
+
+    # "Inactive" is a status, not a frequency
+    Is_Active = Upload_Frequency != "Inactive",
+
+    # Ordered factors
+    Subscriber_Tier  = factor(Subscriber_Tier,
+                              levels = c("Under 100K", "100K–1M", "1M+"), ordered = TRUE),
+    Upload_Frequency = factor(Upload_Frequency,
+                              levels = c("Inactive", "Irregular", "Monthly",
+                                         "Bi-Weekly", "Weekly", "Daily"), ordered = TRUE),
+    Watch_Status     = factor(Watch_Status,
+                              levels = c("Inactive", "Irregular", "Monthly",
+                                         "Bi-Weekly", "Weekly", "Daily"), ordered = TRUE),
+    Personal_Rating  = as.numeric(Personal_Rating)
+  )
+```
+
+## Derived variables
+
+```{r derived}
+YUCT <- YUCT %>%
+  mutate(
+    Channel_Age     = CURRENT_YEAR - First_Upload_Date,
+    Videos_Per_Year = Video_Count / pmax(Channel_Age, 1),
+    Log_Video_Count = log10(Video_Count),
+    Years_Known     = CURRENT_YEAR - Year_Started_Watching,
+
+    # Video count tiers (for charts and chi-square only; keep numeric for models)
+    Video_Count_Tier = cut(Video_Count,
+                           breaks = c(0, 100, 500, 1000, 3000, Inf),
+                           labels = c("<100", "100-499", "500-999", "1,000-2,999", "3,000+"),
+                           ordered_result = TRUE),
+
+    # Survival variables: time from starting to watch until subscribing.
+    # +1 so same-year subscriptions have time = 1 instead of 0.
+    # Unsubscribed channels are censored at the current year.
+    Years_To_Subscribe = if_else(Subscribed, Year_Subscribed - Year_Started_Watching, NA_integer_),
+    Surv_Time  = if_else(Subscribed,
+                         Year_Subscribed - Year_Started_Watching,
+                         CURRENT_YEAR - Year_Started_Watching) + 1,
+    Surv_Event = as.integer(Subscribed),
+
+    Status = factor(if_else(Subscribed, "Subscribed", "Not subscribed"),
+                    levels = c("Subscribed", "Not subscribed"))
+  )
+
+# The time-to-subscribe analyses need the year I subscribed to every subscribed channel.
+# If it was not recorded, they are skipped.
+surv_ok <- sum(YUCT$Subscription_Year_Known) == sum(YUCT$Subscribed)
+```
+
+## Validation checks
+
+```{r validation}
+check <- function(label, bad_rows) {
+  if (nrow(bad_rows) == 0) {
+    cat("OK  :", label, "\n")
+  } else {
+    cat("FAIL:", label, "-", nrow(bad_rows), "row(s)\n")
+    print(select(bad_rows, Channel_Name, First_Upload_Date,
+                 Year_Started_Watching, Year_Subscribed))
+  }
+}
+
+check("No unexpected missing values",
+      YUCT %>% filter(if_any(-c(Year_Subscribed, Years_To_Subscribe, Surv_Time), is.na)))
+check("No duplicate channel names",
+      YUCT %>% filter(duplicated(Channel_Name)))
+check("Started watching after channel existed",
+      YUCT %>% filter(Year_Started_Watching < First_Upload_Date))
+check("Subscribed after started watching",
+      YUCT %>% filter(Subscribed, Year_Subscribed < Year_Started_Watching))
+check("Years are not in the future",
+      YUCT %>% filter(Year_Started_Watching > CURRENT_YEAR | First_Upload_Date > CURRENT_YEAR))
+check("Ratings between 1 and 5",
+      YUCT %>% filter(Personal_Rating < 1 | Personal_Rating > 5))
+check("Video counts are positive",
+      YUCT %>% filter(Video_Count <= 0))
+
+cat("\nSubscribed channels with a recorded subscription year:", sum(YUCT$Subscription_Year_Known), "of", sum(YUCT$Subscribed), "\n")
+cat("\nClass balance:\n"); print(table(YUCT$Status))
+cat("\nNiche groups:\n");  print(table(YUCT$Niche_Grouped))
+```
+
+## Keyword table
+
+`Sub_Niche` holds several themes per cell, so it is split into a long table (one keyword per row) linked to the main table by `Channel_Name`.
+
+```{r keywords}
+keywords <- YUCT %>%
+  select(Channel_Name, Subscribed, Sub_Niche) %>%
+  separate_rows(Sub_Niche, sep = "\\s*/\\s*") %>%
+  rename(Keyword = Sub_Niche) %>%
+  filter(Keyword != "")
+
+keywords %>% count(Keyword, sort = TRUE) %>% head(10)
+```
+
+## Save cleaned data
+
+```{r save-clean}
+dir.create("data_clean", showWarnings = FALSE)
+saveRDS(YUCT,       "data_clean/channels_clean.rds")
+saveRDS(keywords, "data_clean/keywords_long.rds")
+write_csv(YUCT,       "data_clean/channels_clean.csv")
+write_csv(keywords, "data_clean/keywords_long.csv")
+```
+
+# Descriptive Tables
+
+## Subscribed vs. not subscribed
+
+Continuous variables show the median (IQR) with a Wilcoxon test. Categorical variables show n (%) with a Fisher exact test (simulated p-values because of small cell counts).
+
+*Note on how the groups were built:* the unsubscribed group contains only channels I currently watch, so all of them are active. Differences in "channel still active" and in upload frequency partly reflect that sampling choice and should not be read as reasons I subscribe.
+
+```{r table1}
+tbl1 <- YUCT %>%
+  select(Status, Personal_Rating, Video_Count, Avg_Video_Length_Min,
+         Channel_Age, Years_Known, Niche_Grouped, Subscriber_Tier,
+         Upload_Frequency, Primary_Format, Is_Active) %>%
+  tbl_summary(
+    by = Status,
+    label = list(Personal_Rating ~ "Personal rating (1-5)",
+                 Video_Count ~ "Video count",
+                 Avg_Video_Length_Min ~ "Avg. video length (min)",
+                 Channel_Age ~ "Channel age (years)",
+                 Years_Known ~ "Years I have known the channel",
+                 Niche_Grouped ~ "Niche",
+                 Subscriber_Tier ~ "Subscriber tier",
+                 Upload_Frequency ~ "Upload frequency",
+                 Primary_Format ~ "Primary format",
+                 Is_Active ~ "Channel still active"),
+    statistic = list(all_continuous()  ~ "{median} ({p25}, {p75})",
+                     all_categorical() ~ "{n} ({p}%)"),
+    digits = all_continuous() ~ 1
+  ) %>%
+  add_overall() %>%
+  add_p(test = all_categorical() ~ "fisher.test",
+        test.args = all_tests("fisher.test") ~ list(simulate.p.value = TRUE, B = 10000)) %>%
+  bold_labels() %>%
+  modify_caption("**Table 1. Characteristics of subscribed vs. unsubscribed channels**")
+
+tbl1
+```
+
+## Niche profile
+
+```{r table2}
+niche_tbl <- YUCT %>%
+  group_by(Niche = Niche_Grouped) %>%
+  summarise(Channels         = n(),
+            `Pct subscribed` = mean(Subscribed),
+            `Mean rating`    = mean(Personal_Rating),
+            `Median length (min)` = median(Avg_Video_Length_Min),
+            `Median videos`  = median(Video_Count),
+            `Pct still active` = mean(Is_Active),
+            .groups = "drop") %>%
+  arrange(desc(Channels))
+
+niche_tbl %>%
+  gt() %>%
+  tab_header(title = "Table 2. Niche profile",
+             subtitle = "Subscription rate, rating, and catalog size by niche") %>%
+  fmt_percent(c(`Pct subscribed`, `Pct still active`), decimals = 0) %>%
+  fmt_number(`Mean rating`, decimals = 2) %>%
+  fmt_number(c(`Median length (min)`, `Median videos`), decimals = 0, use_seps = TRUE) %>%
+  data_color(columns = `Pct subscribed`,
+             palette = c("#fbe9dc", "#1b7f79"), domain = c(0, 1)) %>%
+  tab_source_note("Niches with fewer than 5 channels are grouped as 'Other'.")
+```
+
+## Subscription candidates
+
+Highly rated channels that I watch but have not subscribed to.
+
+```{r table3}
+cand <- YUCT %>%
+  filter(!Subscribed, Personal_Rating >= 4.5) %>%
+  arrange(desc(Personal_Rating), desc(Years_Known)) %>%
+  transmute(Channel = Channel_Name, Niche = Niche_Grouped,
+            Rating = Personal_Rating, `Watch frequency` = as.character(Watch_Status),
+            `Years watching` = Years_Known, `Upload pace` = as.character(Upload_Frequency))
+
+cand %>%
+  gt() %>%
+  tab_header(title = "Table 3. Highly rated channels I watch but have not subscribed to",
+             subtitle = "Rating of 4.5 or higher") %>%
+  fmt_number(Rating, decimals = 1) %>%
+  data_color(columns = Rating, palette = c("#fbe9dc", "#e07b39"), domain = c(3.5, 5))
+```
+
+## Time from first watch to subscription
+
+This table is only shown when the year I subscribed is recorded for every subscribed channel. I recorded only the year I started watching, so it is omitted.
+
+```{r table4, eval = surv_ok, echo = surv_ok}
+tts <- YUCT %>%
+  filter(Subscribed) %>%
+  group_by(Niche = Niche_Grouped) %>%
+  summarise(Channels = n(),
+            `Median years to subscribe` = median(Years_To_Subscribe),
+            `Mean years to subscribe`   = mean(Years_To_Subscribe),
+            `Pct subscribed same year`  = mean(Years_To_Subscribe == 0),
+            .groups = "drop") %>%
+  arrange(desc(Channels))
+
+tts %>%
+  gt() %>%
+  tab_header(title = "Table 4. Time from first watch to subscription",
+             subtitle = "Subscribed channels only") %>%
+  fmt_number(`Mean years to subscribe`, decimals = 1) %>%
+  fmt_percent(`Pct subscribed same year`, decimals = 0) %>%
+  tab_source_note("Years to subscribe = year subscribed minus year I started watching.")
+```
+
+# Visual Exploration
+
+## Butterfly chart: niche mix
+
+```{r fig1}
+pyr <- YUCT %>%
+  count(Niche_Grouped, Status) %>%
+  mutate(n_plot = if_else(Status == "Subscribed", n, -n),
+         Niche_Grouped = fct_reorder(Niche_Grouped, n, .fun = sum))
+
+ggplot(pyr, aes(n_plot, Niche_Grouped, fill = Status)) +
+  geom_col(width = 0.75) +
+  geom_text(aes(label = n, hjust = if_else(n_plot > 0, -0.3, 1.3)), size = 3.5) +
+  geom_vline(xintercept = 0, colour = "grey30") +
+  scale_x_continuous(labels = abs, expand = expansion(mult = 0.12)) +
+  scale_fill_manual(values = pal) +
+  labs(title = "Where my subscriptions go (and where they don't)",
+       subtitle = "Channels per niche, split by subscription status",
+       x = "Number of channels", y = NULL, fill = NULL)
+```
+
+## Taste river: niches over time
+
+```{r fig2, fig.height=7}
+yr <- YUCT %>%
+  count(Status, Year_Started_Watching, Niche_Grouped) %>%
+  complete(Status,
+           Year_Started_Watching = min(YUCT$Year_Started_Watching):max(YUCT$Year_Started_Watching),
+           Niche_Grouped, fill = list(n = 0))
+
+ggplot(yr, aes(Year_Started_Watching, n, fill = Niche_Grouped)) +
+  geom_area(colour = "white", linewidth = 0.2) +
+  facet_wrap(~Status, ncol = 1, scales = "free_y") +
+  scale_x_continuous(breaks = seq(2010, 2026, 2)) +
+  scale_fill_viridis_d(option = "D", end = 0.95) +
+  labs(title = "How my taste evolved",
+       subtitle = "New channels per year, stacked by niche (2026 is a partial year)",
+       x = "Year I started watching", y = "New channels", fill = "Niche")
+```
+
+## Ridgeline: video length by niche
+
+```{r fig3}
+ggplot(YUCT, aes(Avg_Video_Length_Min, Niche_Grouped, fill = Status)) +
+  geom_density_ridges(alpha = 0.65, scale = 1.1, rel_min_height = 0.01, colour = "white") +
+  scale_x_log10(breaks = c(1, 3, 10, 30, 90)) +
+  scale_fill_manual(values = pal) +
+  labs(title = "How long are the videos I watch?",
+       subtitle = "Average video length by niche (log scale)",
+       x = "Average video length (minutes, log scale)", y = NULL, fill = NULL)
+```
+
+## Bubble map: catalog size vs. video length
+
+```{r fig4}
+label_rows <- YUCT %>%
+  filter(Avg_Video_Length_Min >= 85 | Video_Count >= 8000 |
+           (Personal_Rating == 5 & Video_Count > 4000))
+
+ggplot(YUCT, aes(Video_Count, Avg_Video_Length_Min, colour = Status)) +
+  geom_point(aes(size = Personal_Rating), alpha = 0.7) +
+  geom_text_repel(data = label_rows, aes(label = Channel_Name),
+                  size = 3, show.legend = FALSE, max.overlaps = 20) +
+  scale_x_log10(labels = scales::comma) +
+  scale_y_log10() +
+  scale_colour_manual(values = pal) +
+  scale_size_continuous(range = c(1.5, 7), breaks = c(3, 4, 5)) +
+  labs(title = "Catalog size vs. video length",
+       subtitle = "Bubble size = my personal rating",
+       x = "Video count (log scale)", y = "Avg. length in minutes (log scale)",
+       colour = NULL, size = "Rating")
+```
+
+## Alluvial diagram: from channel type to subscription
+
+```{r fig5, fig.height=7}
+allu <- YUCT %>%
+  count(Subscriber_Tier, Upload_Frequency, Status) %>%
+  mutate(across(c(Subscriber_Tier, Upload_Frequency), as.character))
+
+ggplot(allu, aes(axis1 = Subscriber_Tier, axis2 = Upload_Frequency,
+                 axis3 = Status, y = n)) +
+  geom_alluvium(aes(fill = Status), alpha = 0.7, width = 1/6) +
+  geom_stratum(width = 1/6, fill = "grey95", colour = "grey40") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 3) +
+  scale_x_discrete(limits = c("Subscriber tier", "Upload frequency", "Outcome"),
+                   expand = c(0.08, 0.08)) +
+  scale_fill_manual(values = pal) +
+  labs(title = "From channel type to subscription",
+       subtitle = "Each ribbon is a group of channels flowing from tier to upload pace to my decision",
+       y = "Channels", fill = NULL) +
+  theme(panel.grid = element_blank())
+```
+
+## Heatmap: watch frequency by niche
+
+```{r fig6}
+heat <- YUCT %>%
+  count(Niche_Grouped, Watch_Status) %>%
+  complete(Niche_Grouped, Watch_Status, fill = list(n = 0))
+
+ggplot(heat, aes(Watch_Status, fct_rev(Niche_Grouped), fill = n)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = if_else(n > 0, as.character(n), "")), size = 3.5) +
+  scale_fill_gradient(low = "grey97", high = col_sub) +
+  labs(title = "Watch frequency by niche",
+       subtitle = "Number of channels in each cell",
+       x = "How often I watch", y = NULL, fill = "Channels") +
+  theme(legend.position = "right", panel.grid = element_blank())
+```
+
+## Dumbbell chart: ratings by niche
+
+```{r fig7}
+dumb_long <- YUCT %>%
+  group_by(Niche_Grouped, Status) %>%
+  summarise(mean_rating = mean(Personal_Rating), n = n(), .groups = "drop")
+
+dumb_wide <- dumb_long %>%
+  select(-n) %>%
+  pivot_wider(names_from = Status, values_from = mean_rating) %>%
+  drop_na()   # keep niches that have both groups
+
+dumb_long <- semi_join(dumb_long, dumb_wide, by = "Niche_Grouped")
+
+ggplot() +
+  geom_segment(data = dumb_wide,
+               aes(x = `Not subscribed`, xend = Subscribed,
+                   y = fct_reorder(Niche_Grouped, Subscribed),
+                   yend = fct_reorder(Niche_Grouped, Subscribed)),
+               colour = "grey70", linewidth = 1.2) +
+  geom_point(data = dumb_long,
+             aes(mean_rating, fct_reorder(Niche_Grouped, mean_rating), colour = Status),
+             size = 4) +
+  scale_colour_manual(values = pal) +
+  labs(title = "Do I rate subscribed channels higher?",
+       subtitle = "Mean personal rating by niche (only niches with both groups)",
+       x = "Mean rating", y = NULL, colour = NULL)
+```
+
+## Timeline of each channel
+
+```{r fig8, fig.height=16}
+tl <- YUCT %>%
+  mutate(Channel_Name = fct_reorder(Channel_Name, Year_Started_Watching)) %>%
+  select(Channel_Name, Status, `Channel created` = First_Upload_Date,
+         `Started watching` = Year_Started_Watching)
+
+tl_long <- tl %>%
+  pivot_longer(c(`Channel created`, `Started watching`), names_to = "Event", values_to = "Year") %>%
+  mutate(Event = factor(Event, levels = c("Channel created", "Started watching")))
+
+ggplot() +
+  geom_segment(data = tl, aes(x = `Channel created`, xend = `Started watching`,
+                              y = Channel_Name, yend = Channel_Name),
+               colour = "grey80") +
+  geom_point(data = tl_long, aes(Year, Channel_Name, colour = Event, shape = Event),
+             size = 2) +
+  facet_grid(Status ~ ., scales = "free_y", space = "free_y") +
+  scale_colour_manual(values = c("grey50", col_sub)) +
+  scale_shape_manual(values = c(1, 16)) +
+  scale_x_continuous(breaks = seq(2005, 2025, 5)) +
+  labs(title = "From channel creation to my first watch",
+       subtitle = "Channels sorted by the year I started watching, split by subscription status",
+       x = NULL, y = NULL, colour = NULL, shape = NULL) +
+  theme(axis.text.y = element_text(size = 5))
+```
+
+## Recurring keywords
+
+```{r fig9}
+top_kw <- keywords %>%
+  count(Keyword, sort = TRUE) %>%
+  slice_head(n = 15) %>%
+  pull(Keyword)
+
+keywords %>%
+  filter(Keyword %in% top_kw) %>%
+  mutate(Status = factor(if_else(Subscribed, "Subscribed", "Not subscribed"),
+                         levels = c("Subscribed", "Not subscribed"))) %>%
+  count(Keyword, Status) %>%
+  mutate(Keyword = fct_reorder(Keyword, n, .fun = sum)) %>%
+  ggplot(aes(n, Keyword, fill = Status)) +
+  geom_col() +
+  scale_fill_manual(values = pal) +
+  labs(title = "Recurring themes in my channels",
+       subtitle = "Top 15 sub-niche keywords (a channel can have several)",
+       x = "Mentions", y = NULL, fill = NULL)
+```
+
+## Correlation heatmap
+
+```{r fig10}
+num <- YUCT %>%
+  transmute(Subscribed = as.numeric(Subscribed),
+            Rating = Personal_Rating,
+            `Log videos` = Log_Video_Count,
+            `Avg length` = Avg_Video_Length_Min,
+            `Channel age` = Channel_Age,
+            `Years known` = Years_Known,
+            `Videos/yr (log)` = log10(Videos_Per_Year))
+
+cm <- cor(num, method = "spearman", use = "pairwise.complete.obs") %>%
+  as.data.frame() %>%
+  rownames_to_column("a") %>%
+  pivot_longer(-a, names_to = "b", values_to = "rho")
+
+ggplot(cm, aes(a, b, fill = rho)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", rho)), size = 3.3) +
+  scale_fill_gradient2(low = col_not, mid = "white", high = col_sub, limits = c(-1, 1)) +
+  labs(title = "How my variables relate", subtitle = "Spearman correlations",
+       x = NULL, y = NULL, fill = "rho") +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1),
+        legend.position = "right", panel.grid = element_blank())
+```
+
+# Group Comparison Tests
+
+## Numeric variables (Wilcoxon rank-sum)
+
+```{r tests-numeric}
+num_vars <- c("Personal_Rating", "Video_Count", "Avg_Video_Length_Min",
+              "Channel_Age", "Years_Known", "Videos_Per_Year")
+
+num_results <- map_dfr(num_vars, function(v) {
+  w <- wilcox.test(YUCT[[v]] ~ YUCT$Subscribed, exact = FALSE)
+  tibble(variable = v,
+         median_subscribed = median(YUCT[[v]][YUCT$Subscribed]),
+         median_not        = median(YUCT[[v]][!YUCT$Subscribed]),
+         p_value           = w$p.value)
+})
+num_results
+```
+
+## Categorical variables (Fisher exact, simulated p-value)
+
+```{r tests-categorical}
+cat_vars <- c("Niche_Grouped", "Subscriber_Tier", "Upload_Frequency",
+              "Watch_Status", "Primary_Format", "Is_Active")
+
+cat_results <- map_dfr(cat_vars, function(v) {
+  tab <- table(YUCT[[v]], YUCT$Subscribed)
+  tibble(variable = v,
+         p_value = fisher.test(tab, simulate.p.value = TRUE, B = 10000)$p.value)
+})
+cat_results
+```
+
+## Multiple-comparison adjustment
+
+With about a dozen tests, some small p-values can appear by chance, so the p-values are also adjusted with Holm's method. As noted above, the "still active" and upload-frequency differences partly come from how the unsubscribed group was built.
+
+```{r tests-adjust}
+bind_rows(num_results %>% select(variable, p_value),
+          cat_results) %>%
+  mutate(p_holm = p.adjust(p_value, method = "holm")) %>%
+  arrange(p_value)
+```
+
+# Modeling
+
+The sample is small (119 channels, 61 subscribed), so every model here is **exploratory**. Predictors are kept few, numeric predictors are standardized (odds ratios and hazard ratios are **per 1 standard deviation**), and predictive performance is judged with repeated cross-validation instead of in-sample fit.
+
+Two variables are deliberately left out of the "why do I subscribe" models:
+
+- **Personal rating** is partly a *result* of liking a channel enough to subscribe, so using it as a predictor would be circular. It is modeled as its own outcome later.
+- **Watch frequency** describes behavior after the subscribe decision, so it is also an outcome, not a cause.
+
+## Model data
+
+```{r model-data}
+mod <- YUCT %>%
+  transmute(
+    Subscribed  = as.integer(Subscribed),
+    Niche       = Niche_Grouped,
+    Log_Length  = log10(Avg_Video_Length_Min),
+    Log_Videos  = Log_Video_Count,
+    Channel_Age,
+    Tier        = as.integer(Subscriber_Tier),     # 1 = Under 100K ... 3 = 1M+
+    Upload_Pace = as.integer(Upload_Frequency),    # 1 = Inactive ... 6 = Daily
+    Short_Form  = as.integer(Has_Short_Form),
+    Years_Known
+  )
+
+num_cols <- c("Log_Length", "Log_Videos", "Channel_Age", "Tier", "Upload_Pace", "Years_Known")
+mod_s <- mod %>% mutate(across(all_of(num_cols), ~ as.numeric(scale(.x))))
+
+# Collinearity check: very high correlations (above about 0.7) would make coefficients unstable
+round(cor(mod[num_cols]), 2)
+```
+
+## Logistic regression: what predicts whether I subscribe?
+
+The baseline model uses channel characteristics only. A second model adds niche, and the two are compared with AIC and a likelihood-ratio test. `Years_Known` is a control for how long I have known a channel, since recently found channels have had little time to convert. It is partly mechanical, so interpret it with care.
+
+```{r logit}
+f_base  <- Subscribed ~ Log_Length + Log_Videos + Channel_Age + Tier + Upload_Pace +
+                        Short_Form + Years_Known
+f_niche <- update(f_base, . ~ . + Niche)
+
+fit_base  <- glm(f_base,  data = mod_s, family = binomial)
+fit_niche <- glm(f_niche, data = mod_s, family = binomial)
+
+# Model comparison
+tibble(Model = c("Channel traits", "Channel traits + niche"),
+       AIC = c(AIC(fit_base), AIC(fit_niche)),
+       McFadden_R2 = c(1 - logLik(fit_base) / logLik(update(fit_base, . ~ 1)),
+                       1 - logLik(fit_niche) / logLik(update(fit_niche, . ~ 1)))) %>%
+  gt() %>%
+  fmt_number(c(AIC, McFadden_R2), decimals = 2) %>%
+  tab_header(title = "Logistic regression model comparison")
+
+anova(fit_base, fit_niche, test = "Chisq")
+```
+
+```{r logit-or}
+or_tbl <- tidy(fit_base, exponentiate = TRUE, conf.int = TRUE) %>%
+  filter(term != "(Intercept)")
+
+or_tbl %>%
+  transmute(Predictor = term, `Odds ratio` = estimate,
+            `95% CI low` = conf.low, `95% CI high` = conf.high, `p-value` = p.value) %>%
+  gt() %>%
+  fmt_number(where(is.numeric), decimals = 2) %>%
+  tab_header(title = "Odds of subscribing (per 1 SD for numeric predictors)")
+
+ggplot(or_tbl, aes(estimate, fct_reorder(term, estimate), colour = p.value < 0.05)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(aes(xmin = conf.low, xmax = conf.high)) +
+  scale_x_log10() +
+  scale_colour_manual(values = c(`TRUE` = col_sub, `FALSE` = "grey55"),
+                      labels = c(`TRUE` = "p < 0.05", `FALSE` = "p >= 0.05")) +
+  labs(title = "What predicts that I subscribe?",
+       subtitle = "Odds ratios with 95% confidence intervals (log scale)",
+       x = "Odds ratio", y = NULL, colour = NULL)
+```
+
+### Sensitivity check: active channels only
+
+All unsubscribed channels are ones I currently watch, so they are all active, while some subscribed channels are inactive. To make sure the results do not simply reflect that difference, the same model is refit using only active channels.
+
+```{r logit-active}
+mod_active <- mod[YUCT$Is_Active, ] %>%
+  mutate(across(all_of(num_cols), ~ as.numeric(scale(.x))))
+
+fit_active <- glm(f_base, data = mod_active, family = binomial)
+
+bind_rows(
+  tidy(fit_base,   exponentiate = TRUE, conf.int = TRUE) %>% mutate(Sample = "All channels"),
+  tidy(fit_active, exponentiate = TRUE, conf.int = TRUE) %>% mutate(Sample = "Active channels only")
+) %>%
+  filter(term != "(Intercept)") %>%
+  transmute(Sample, Predictor = term, `Odds ratio` = estimate,
+            `95% CI low` = conf.low, `95% CI high` = conf.high, `p-value` = p.value) %>%
+  gt(groupname_col = "Sample") %>%
+  fmt_number(where(is.numeric), decimals = 2) %>%
+  tab_header(title = "Sensitivity check: odds of subscribing",
+             subtitle = "All channels vs. active channels only (per 1 SD for numeric predictors)")
+```
+
+## Random forest and cross-validated comparison
+
+A random forest can capture non-linear effects and interactions that the logistic model cannot. All three models are compared with **10 repeats of stratified 5-fold cross-validation**, using AUC (the probability that a randomly chosen subscribed channel gets a higher predicted score than a randomly chosen unsubscribed one; 0.5 is chance).
+
+```{r cv}
+auc <- function(y, p) {
+  r  <- rank(p)
+  n1 <- sum(y == 1)
+  n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+cv_auc <- function(formula, data, model = c("glm", "rf"), k = 5, reps = 10) {
+  model <- match.arg(model)
+  out <- numeric(0)
+  for (r in seq_len(reps)) {
+    folds <- integer(nrow(data))
+    for (cl in 0:1) {
+      idx <- which(data$Subscribed == cl)
+      folds[idx] <- sample(rep(1:k, length.out = length(idx)))
+    }
+    for (i in seq_len(k)) {
+      tr <- data[folds != i, ]
+      te <- data[folds == i, ]
+      p <- if (model == "glm") {
+        suppressWarnings(predict(glm(formula, data = tr, family = binomial),
+                                 te, type = "response"))
+      } else {
+        tr$Subscribed <- factor(tr$Subscribed, levels = c(0, 1))
+        predict(ranger(formula, data = tr, probability = TRUE, num.trees = 500),
+                te)$predictions[, "1"]
+      }
+      out <- c(out, auc(te$Subscribed, p))
+    }
+  }
+  out
+}
+
+set.seed(42)
+cv_results <- bind_rows(
+  tibble(Model = "Logistic: channel traits",         AUC = cv_auc(f_base,  mod_s, "glm")),
+  tibble(Model = "Logistic: traits + niche",         AUC = cv_auc(f_niche, mod_s, "glm")),
+  tibble(Model = "Random forest: traits + niche",    AUC = cv_auc(f_niche, mod,   "rf"))
+)
+
+cv_results %>%
+  group_by(Model) %>%
+  summarise(`Mean AUC` = mean(AUC), `SD across folds` = sd(AUC), .groups = "drop") %>%
+  gt() %>%
+  fmt_number(where(is.numeric), decimals = 3) %>%
+  tab_header(title = "Cross-validated predictive performance",
+             subtitle = "10 x 5-fold stratified cross-validation; AUC of 0.5 = chance")
+
+ggplot(cv_results, aes(AUC, fct_reorder(Model, AUC))) +
+  geom_vline(xintercept = 0.5, linetype = "dashed", colour = "grey50") +
+  geom_boxplot(fill = col_sub, alpha = 0.4, outlier.alpha = 0.4) +
+  labs(title = "Can channel traits predict my subscriptions?",
+       subtitle = "AUC across cross-validation folds (dashed line = chance)",
+       x = "AUC", y = NULL)
+```
+
+```{r rf-importance}
+rf_fit <- ranger(f_niche,
+                 data = mutate(mod, Subscribed = factor(Subscribed, levels = c(0, 1))),
+                 probability = TRUE, importance = "permutation",
+                 num.trees = 1000, seed = 42)
+
+enframe(rf_fit$variable.importance, name = "Variable", value = "Importance") %>%
+  ggplot(aes(Importance, fct_reorder(Variable, Importance))) +
+  geom_col(fill = col_sub) +
+  labs(title = "Which variables matter most to the random forest?",
+       subtitle = "Permutation importance (drop in accuracy when a variable is shuffled)",
+       x = "Importance", y = NULL)
+```
+
+## Survival analysis: how quickly do I subscribe?
+
+**Status in this report:** this analysis requires the year I subscribed to each subscribed channel. I only recorded the year I started watching, so it was **not run**; the code below is included so it can be run once a `Year_Subscribed` column is added to the CSV.
+
+Each channel is a "time until subscribing" observation. **Subscribed channels are events.** **Unsubscribed channels are censored**: I have watched them for `Years_Known` years without subscribing *so far*, so all I know is that the true time is at least that long. This handles the problem that recently discovered channels have not had time to convert. Time is measured in years from the first watch, plus one so that same-year subscriptions are not zero.
+
+```{r surv-check, echo = FALSE, results = "asis"}
+if (!surv_ok) {
+  cat("> **Not run.** The year I subscribed was not recorded for the subscribed channels, so the time",
+      "from first watch to subscription cannot be measured. Add a `Year_Subscribed` column to the CSV",
+      "to enable this section.")
+} else {
+  cat("> Subscription year recorded for", sum(YUCT$Subscription_Year_Known), "subscribed channels.")
+}
+```
+
+```{r km, eval = surv_ok, echo = surv_ok}
+km_all <- survfit(Surv(Surv_Time, Surv_Event) ~ 1, data = YUCT)
+summary(km_all)$table   # median time to subscribe (NA if fewer than half ever subscribe)
+
+km_plot <- function(var, title) {
+  form <- as.formula(paste("Surv(Surv_Time, Surv_Event) ~", var))
+  fit  <- survfit(form, data = YUCT)
+  lr   <- survdiff(form, data = YUCT)
+  p    <- pchisq(lr$chisq, df = length(lr$n) - 1, lower.tail = FALSE)
+
+  tidy(fit) %>%
+    mutate(group = str_remove(strata, "^.*="), cumulative = 1 - estimate) %>%
+    ggplot(aes(time, cumulative, colour = group)) +
+    geom_step(linewidth = 1) +
+    scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+    scale_colour_viridis_d(end = 0.9) +
+    labs(title = title,
+         subtitle = sprintf("Log-rank test p = %.3f", p),
+         x = "Years since I started watching (+1)",
+         y = "Share of channels I have subscribed to", colour = NULL)
+}
+
+km_plot("Subscriber_Tier", "Time to subscribe by subscriber tier")
+km_plot("Niche_Grouped",   "Time to subscribe by niche")
+km_plot("Has_Short_Form",  "Time to subscribe: short-form content or not")
+```
+
+```{r cox, eval = surv_ok, echo = surv_ok}
+cox_data <- bind_cols(mod_s, YUCT %>% select(Surv_Time, Surv_Event))
+
+cox_fit <- coxph(Surv(Surv_Time, Surv_Event) ~ Log_Length + Log_Videos + Channel_Age +
+                   Tier + Upload_Pace + Short_Form,
+                 data = cox_data)
+
+hr_tbl <- tidy(cox_fit, exponentiate = TRUE, conf.int = TRUE)
+
+hr_tbl %>%
+  transmute(Predictor = term, `Hazard ratio` = estimate,
+            `95% CI low` = conf.low, `95% CI high` = conf.high, `p-value` = p.value) %>%
+  gt() %>%
+  fmt_number(where(is.numeric), decimals = 2) %>%
+  tab_header(title = "Cox model: speed of subscribing (per 1 SD for numeric predictors)",
+             subtitle = "Hazard ratio above 1 = I subscribe faster")
+
+ggplot(hr_tbl, aes(estimate, fct_reorder(term, estimate), colour = p.value < 0.05)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(aes(xmin = conf.low, xmax = conf.high)) +
+  scale_x_log10() +
+  scale_colour_manual(values = c(`TRUE` = col_sub, `FALSE` = "grey55"),
+                      labels = c(`TRUE` = "p < 0.05", `FALSE` = "p >= 0.05")) +
+  labs(title = "What makes me subscribe faster?",
+       subtitle = "Cox hazard ratios with 95% confidence intervals (log scale)",
+       x = "Hazard ratio", y = NULL, colour = NULL)
+
+# Proportional-hazards assumption: small p-values suggest the effect changes over time
+cox.zph(cox_fit)
+```
+
+## Ordinal regression: what predicts my rating and watch frequency?
+
+Ratings (3 to 5 in half-steps) and watch frequency are ordered categories, so proportional-odds models (`MASS::polr`) are used. The proportional-odds assumption is not formally tested here, which is a limitation.
+
+```{r ordinal}
+# Sparse categories (only 2 channels rated 3, only 3 watched bi-weekly) make the model's
+# matrix singular, so neighbouring levels are merged before fitting.
+ord <- bind_cols(mod_s, YUCT %>% select(Personal_Rating, Watch_Status)) %>%
+  mutate(
+    Rating_f = factor(case_when(Personal_Rating <= 3.5 ~ "3.5 or lower",
+                                Personal_Rating == 4   ~ "4",
+                                Personal_Rating == 4.5 ~ "4.5",
+                                TRUE                   ~ "5"),
+                      levels = c("3.5 or lower", "4", "4.5", "5"), ordered = TRUE),
+    Watch_f  = factor(case_when(Watch_Status %in% c("Inactive", "Irregular") ~ "Inactive / irregular",
+                                Watch_Status %in% c("Monthly", "Bi-Weekly")  ~ "Monthly or bi-weekly",
+                                TRUE ~ as.character(Watch_Status)),
+                      levels = c("Inactive / irregular", "Monthly or bi-weekly",
+                                 "Weekly", "Daily"), ordered = TRUE),
+    Rating_z = as.numeric(scale(Personal_Rating))
+  )
+
+table(ord$Rating_f)   # every level should have a reasonable number of channels
+table(ord$Watch_f)
+
+fit_rating <- MASS::polr(Rating_f ~ Subscribed + Log_Length + Log_Videos + Tier +
+                           Upload_Pace + Years_Known,
+                         data = ord, Hess = TRUE)
+
+fit_watch  <- MASS::polr(Watch_f ~ Subscribed + Rating_z + Log_Length +
+                           Log_Videos + Tier + Upload_Pace + Years_Known,
+                         data = ord, Hess = TRUE)
+
+polr_tbl <- function(fit) {
+  ct <- coef(summary(fit))[names(fit$coefficients), , drop = FALSE]
+  tibble(Predictor = rownames(ct),
+         `Odds ratio` = exp(ct[, "Value"]),
+         `p-value`    = 2 * pnorm(abs(ct[, "t value"]), lower.tail = FALSE))
+}
+
+polr_tbl(fit_rating) %>%
+  gt() %>% fmt_number(where(is.numeric), decimals = 3) %>%
+  tab_header(title = "What predicts my rating?",
+             subtitle = "Odds ratio above 1 = higher rating (per 1 SD for numeric predictors)")
+
+polr_tbl(fit_watch) %>%
+  gt() %>% fmt_number(where(is.numeric), decimals = 3) %>%
+  tab_header(title = "What predicts how often I watch?",
+             subtitle = "Odds ratio above 1 = watch more often (per 1 SD for numeric predictors)")
+```
+
+# Interpretation
+
+Subscribed channels are the ones I rate highest and have known longest: their median rating is 4.5 compared with 4.0 for unsubscribed channels (43% are rated 5 versus 3%), and they are older (median 11 vs. 6 years) and have been in my viewing longer (7 vs. 3 years), although I cannot tell whether I subscribe because I love a channel or rate it highly because I subscribed. Catalog size was the only channel trait that clearly predicted subscribing, with each standard deviation increase cutting my odds of subscribing by about 64% (odds ratio 0.36, p = 0.01), so I tend to subscribe to smaller, more selective channels and watch very prolific ones without subscribing, while video length, subscriber tier, and format showed no clear difference. Niche added predictive value (AIC 148.5 to 141.0, p = 0.003), with only 33% of gaming channels subscribed compared with 80% or more of anime and "Other" channels. The logistic models reached a cross-validated AUC of about 0.71 to 0.73 and the random forest 0.85, so channel traits explain much of my behavior but not all of it. Subscribing did not change how often I watch a channel (p = 0.58), while upload pace and catalog size did, and most highly rated channels I have not subscribed to are recent discoveries, which suggests a lag before I subscribe. I could not measure how quickly I subscribe because I did not record the year I subscribed, so that question remains open.
+
+# Limitations
+
+The biggest limitation is that I recorded the year I started watching each channel but not the year I subscribed, so the time from first watch to subscription could not be measured and the survival analysis was not run. The unsubscribed group contains only channels I currently watch, so differences in activity and upload frequency partly reflect how I built the sample (I added a sensitivity check on active channels only), and channels I tried briefly and dropped are missing. With 119 channels from one person, the models are exploratory, their confidence intervals are wide, and the results describe my habits rather than YouTube viewers in general. Start years and ratings come from memory, many cluster around 2015 and 2016, and video counts and subscriber tiers are approximate. Rating and subscription are entangled, so their strong association (odds ratio about 10.8) cannot be separated into cause and effect, and years known and channel age are strongly correlated (r = 0.75), which makes their separate coefficients unreliable. Related channels such as Smosh, Sidemen, and the Vanoss Crew share audiences, so observations are not fully independent. Merging rare niches and sparse rating and watch categories involved judgment, the ordinal models assume proportional odds that I did not test, and the Holm adjustment covers only the 12 group comparisons, so results near p = 0.05 should be treated cautiously.
+
+# Appendix
+
+## Data dictionary
+
+```{r dictionary}
+dictionary <- tribble(
+  ~Variable,               ~Type,            ~Source,   ~Description,
+  "Channel_Name",          "Text",           "Manual",  "Name of the YouTube channel (unique ID)",
+  "Primary_Niche",         "Category",       "Manual",  "Main content category",
+  "Niche_Grouped",         "Factor",         "Derived", "Primary niche with niches under 5 channels merged into 'Other'",
+  "Sub_Niche",             "Text",           "Manual",  "Specific themes, separated by ' / '",
+  "Subscriber_Tier",       "Ordered factor", "Manual",  "Under 100K < 100K-1M < 1M+",
+  "Video_Count",           "Numeric",        "Manual",  "Approximate number of videos at collection time",
+  "Primary_Format",        "Category",       "Manual",  "Long-form, short-form, or livestream",
+  "Avg_Video_Length_Min",  "Numeric",        "Manual",  "Typical video length in minutes",
+  "Upload_Frequency",      "Ordered factor", "Manual",  "How often the channel uploads",
+  "First_Upload_Date",     "Year",           "Manual",  "Year of the channel's first upload",
+  "Personal_Rating",       "Numeric",        "Manual",  "My rating from 1 to 5 in half-steps",
+  "Subscribed",            "Logical",        "Manual",  "TRUE if I am subscribed",
+  "Watch_Status",          "Ordered factor", "Manual",  "How often I watch the channel",
+  "Year_Subscribed",       "Year",           "Optional", "Year I subscribed (not recorded; empty unless added to the CSV)",
+  "Year_Started_Watching", "Year",           "Manual",  "Year I started watching",
+  "Subscription_Year_Known","Logical",       "Derived", "TRUE if the year I subscribed is recorded",
+  "Channel_Age",           "Numeric",        "Derived", "2026 minus first upload year",
+  "Videos_Per_Year",       "Numeric",        "Derived", "Video count divided by channel age",
+  "Years_Known",           "Numeric",        "Derived", "2026 minus the year I started watching",
+  "Years_To_Subscribe",    "Numeric",        "Derived", "Subscription year minus start year (subscribed only)",
+  "Surv_Time / Surv_Event","Numeric",        "Derived", "Time and event indicator for survival analysis (unsubscribed = censored)",
+  "Is_Active",             "Logical",        "Derived", "FALSE if the channel is marked Inactive"
+)
+
+dictionary %>%
+  gt() %>%
+  tab_header(title = "Data dictionary") %>%
+  tab_style(style = cell_text(weight = "bold"), locations = cells_body(columns = Variable)) %>%
+  tab_style(style = cell_fill(color = "#eef6f5"),
+            locations = cells_body(rows = Source == "Derived"))
+```
+
+## Data-quality log
+
+```{r quality-log}
+quality_log <- tribble(
+  ~Issue,                                                  ~Handling,
+  "Typos in column names (Perosnal_rating, Watch_Statue)", "Renamed at import",
+  "Inconsistent capitalization (daily vs. Daily)",         "Standardized with str_to_title()",
+  "Trailing whitespace in text values",                    "Removed with str_squish()",
+  "Overlapping niche labels (Animation / Fiction)",        "Merged into Animation",
+  "Rare niches (fewer than 5 channels)",                   "Grouped as 'Other' for modeling",
+  "Multi-value format and sub-niche cells",                "Flag columns and a long keyword table",
+  "Year_Discoverer name unclear (it is the year I started watching)", "Renamed to Year_Started_Watching",
+  "Impossible dates (subscribed before channel existed)",  "Corrected manually; validation check added",
+  "Inactive listed as an upload frequency",                "Separate Is_Active column",
+  "Highly skewed video counts",                            "Log10 version and video-count tiers"
+)
+
+quality_log %>%
+  gt() %>%
+  tab_header(title = "Data-quality issues and how they were handled") %>%
+  cols_width(Issue ~ px(380), Handling ~ px(380))
+```
+
+## Session information
+
+```{r session}
+sessionInfo()
+```
