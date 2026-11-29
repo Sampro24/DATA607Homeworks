@@ -1,0 +1,14 @@
+---
+title: "Document Classification Approach"
+author: "Samantha Mesa"
+date: '`r Sys.Date()`'
+output: html_document
+---
+
+## Approach
+
+Using the SpamAssassin public corpus of real spam and ham emails, I downloaded the archives directly in R so the whole analysis can be reproduced from one script, parsing each raw message into a label and text. I cleaned the text by stripping HTML, masking URLs and addresses with placeholder tokens, lowercasing, and removing punctuation, numbers, and stopwords. I stemmed it and built a document-term matrix, dropping rare terms. An 80/20 stratified split kept spam proportions constant. I fit Naive Bayes, lasso logistic regression, a linear SVM, and a random forest, experimenting with TF-IDF weighting and bigrams, and set a stringent spam threshold based on cross-validated training predictions. Each model was evaluated once on the held-out set using accuracy, sensitivity, specificity, precision, F1, and AUC, with precision and specificity weighted heavily since false positives cost more than missed spam. New emails were then pushed through the same cleaning pipeline, mapped to the training vocabulary, and classified with the trained model.After comparing the models on the held-out set, I scored a second, independent test set of 400 messages (200 ham and 200 spam) sampled from two SpamAssassin archives that were never used for training or model selection. Exact duplicates of training mail were removed first.
+
+## Potenial Challenges
+
+The corpus site is unreliable, so cache downloads locally and confirm untar() handles .tar.bz2. Parsing is messy, since raw messages mix encodings, HTML, and multipart content, plus a cmds index file to skip, and skipping the encoding conversion causes cryptic tm errors. The corpus is fairly balanced, at about 54% ham and 46% spam, so accuracy is a meaningful measure. I still report sensitivity, specificity, and F1, because missing spam and flagging real mail are different kinds of mistakes with different costs. Document-term matrices are huge and sparse, so dense conversion, especially with bigrams, can exhaust memory; dropping sparse terms and keeping matrices sparse controls this. Leakage is easy: computing IDF weights, the vocabulary, or the threshold on the test set inflates results, so all must come from training data only. When classifying new emails, words outside the training vocabulary are ignored, so new text needs identical preprocessing or predictions are unreliable. Finally, the 2003 corpus predates image-only spam, polished phishing, and obfuscated words, so real-world accuracy may trail test results, and dropping headers like the sender domain could help.

@@ -1,0 +1,703 @@
+---
+title: "Document Classification CodeBase"
+author: "Samantha Mesa"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+## Approach
+
+Using the SpamAssassin public corpus of real spam and ham emails, I downloaded the archives directly in R so the whole analysis can be reproduced from one script, parsing each raw message into a label and text. I cleaned the text by stripping HTML, masking URLs and addresses with placeholder tokens, lowercasing, and removing punctuation, numbers, and stopwords. I stemmed it and built a document-term matrix, dropping rare terms. An 80/20 stratified split kept spam proportions constant. I fit Naive Bayes, lasso logistic regression, a linear SVM, and a random forest, experimenting with TF-IDF weighting and bigrams, and set a stringent spam threshold based on cross-validated training predictions. Each model was evaluated once on the held-out set using accuracy, sensitivity, specificity, precision, F1, and AUC, with precision and specificity weighted heavily since false positives cost more than missed spam. New emails were then pushed through the same cleaning pipeline, mapped to the training vocabulary, and classified with the trained model.After comparing the models on the held-out set, I scored a second, independent test set of 400 messages (200 ham and 200 spam) sampled from two SpamAssassin archives that were never used for training or model selection. Exact duplicates of training mail were removed first.
+
+## Potenial Challenges
+
+The corpus site is unreliable, so cache downloads locally and confirm untar() handles .tar.bz2. Parsing is messy, since raw messages mix encodings, HTML, and multipart content, plus a cmds index file to skip, and skipping the encoding conversion causes cryptic tm errors. The corpus is fairly balanced, at about 54% ham and 46% spam, so accuracy is a meaningful measure. I still report sensitivity, specificity, and F1, because missing spam and flagging real mail are different kinds of mistakes with different costs. Document-term matrices are huge and sparse, so dense conversion, especially with bigrams, can exhaust memory; dropping sparse terms and keeping matrices sparse controls this. Leakage is easy: computing IDF weights, the vocabulary, or the threshold on the test set inflates results, so all must come from training data only. When classifying new emails, words outside the training vocabulary are ignored, so new text needs identical preprocessing or predictions are unreliable. Finally, the 2003 corpus predates image-only spam, polished phishing, and obfuscated words, so real-world accuracy may trail test results, and dropping headers like the sender domain could help.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Packages
+
+```{r packages}
+needed <- c("tm", "SnowballC", "e1071", "glmnet", "caret",
+            "dplyr", "stringr", "ggplot2", "tibble", "Matrix",
+            "ranger", "pROC", "tidyr", "SparseM")
+to_install <- setdiff(needed, rownames(installed.packages()))
+if (length(to_install)) install.packages(to_install)
+
+library(tm)
+library(SnowballC)
+library(e1071)
+library(glmnet)
+library(caret)
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(tibble)
+library(Matrix)
+library(ranger)
+library(pROC)
+library(tidyr)
+
+set.seed(612)
+```
+
+# Data acquisition
+
+The archives are downloaded once and cached in a local `data/` folder, so the
+document can be knit repeatedly without re-downloading.
+
+```{r download}
+base_url <- "https://spamassassin.apache.org/old/publiccorpus/"
+archives <- tibble::tribble(
+  ~file,                          ~label,  ~folder,
+  "20030228_easy_ham_2.tar.bz2",  "ham",   "easy_ham_2",
+  "20030228_hard_ham.tar.bz2",    "ham",   "hard_ham",
+  "20030228_spam_2.tar.bz2",      "spam",  "spam_2"
+)
+
+dir.create("data", showWarnings = FALSE)
+
+for (i in seq_len(nrow(archives))) {
+  dest <- file.path("data", archives$file[i])
+  if (!file.exists(dest)) {
+    download.file(paste0(base_url, archives$file[i]), dest,
+                  mode = "wb", quiet = TRUE)
+  }
+  if (!dir.exists(file.path("data", archives$folder[i]))) {
+    untar(dest, exdir = "data")
+  }
+}
+
+list.files("data")
+```
+
+# Parsing the raw e-mails
+
+Each file is a raw RFC-822 message: headers, a blank line, then the body.
+Messages contain mixed encodings, so everything is read as latin1 and then
+converted to ASCII to avoid errors downstream.
+
+```{r parse}
+read_email <- function(path) {
+  lines <- readLines(path, warn = FALSE, encoding = "latin1")
+  lines <- iconv(lines, from = "latin1", to = "ASCII", sub = " ")
+
+  # Header / body separator = first completely blank line
+  blank <- which(lines == "")[1]
+  header <- if (!is.na(blank) && blank > 1) lines[seq_len(blank - 1)] else character()
+  body   <- if (!is.na(blank)) lines[-seq_len(blank)] else lines
+
+  subject <- str_subset(header, regex("^Subject:", ignore_case = TRUE))[1]
+  subject <- str_remove(subject, regex("^Subject:\\s*", ignore_case = TRUE))
+
+  tibble(subject = ifelse(is.na(subject), "", subject),
+         body    = paste(body, collapse = " "))
+}
+
+emails <- lapply(seq_len(nrow(archives)), function(i) {
+  files <- list.files(file.path("data", archives$folder[i]),
+                      full.names = TRUE)
+  files <- files[basename(files) != "cmds"]   # index file shipped in archive
+  bind_rows(lapply(files, read_email)) %>%
+    mutate(label = archives$label[i],
+           source = archives$folder[i],
+           file = basename(files))
+}) %>% bind_rows()
+
+# Subject line is a strong signal, so it is kept as part of the text
+emails <- emails %>%
+  mutate(text = paste(subject, body)) %>%
+  filter(nchar(str_squish(text)) > 0)
+
+emails %>% count(source, label)
+```
+
+```{r class-balance}
+emails %>%
+  count(label) %>%
+  mutate(pct = round(100 * n / sum(n), 1))
+```
+
+The two classes are fairly balanced, so accuracy is a meaningful headline
+number. It still hides *which* mistakes are made, so sensitivity, specificity,
+precision and F1 are reported as well.
+
+# Text cleaning
+
+Cleaning works on one document at a time, so it can safely be applied to all
+documents before the split without leaking information between them.
+
+```{r clean}
+clean_corpus <- function(txt) {
+  txt <- str_replace_all(txt, "<[^>]+>", " ")                 # strip HTML tags
+  txt <- str_replace_all(txt, "http\\S+|www\\.\\S+", " urltoken ")
+  txt <- str_replace_all(txt, "\\S+@\\S+", " emailtoken ")
+  corp <- VCorpus(VectorSource(txt))
+  corp <- tm_map(corp, content_transformer(tolower))
+  corp <- tm_map(corp, removePunctuation)
+  corp <- tm_map(corp, removeNumbers)
+  corp <- tm_map(corp, removeWords, stopwords("english"))
+  corp <- tm_map(corp, stemDocument)
+  corp <- tm_map(corp, stripWhitespace)
+  corp
+}
+
+corp <- clean_corpus(emails$text)
+```
+
+# Train / test split and document-term matrix
+
+A stratified 80/20 split keeps the spam proportion the same in both sets. The
+test set is **never** used for fitting or tuning. The split comes *before* the
+document-term matrix is built, so the vocabulary (and the removal of rare
+terms) is decided by training documents only.
+
+```{r split}
+y <- factor(emails$label, levels = c("ham", "spam"))
+idx_train <- as.vector(createDataPartition(y, p = 0.8, list = FALSE))
+
+y_train <- y[idx_train]
+y_test  <- y[-idx_train]
+
+table(train = y_train)
+table(test = y_test)
+```
+
+Very rare words add noise and make the matrix huge, so terms that appear in
+fewer than about 0.5% of the training documents are dropped.
+
+```{r dtm}
+dtm_train <- DocumentTermMatrix(corp[idx_train],
+                                control = list(wordLengths = c(3, 20)))
+dtm_train <- removeSparseTerms(dtm_train, 0.995)
+vocab <- Terms(dtm_train)
+dtm_train
+
+# Convert a tm matrix to a sparse matrix whose columns are exactly `terms`
+# (terms not in the list are ignored, missing terms are 0)
+to_sparse <- function(d, terms, binary = FALSE) {
+  j  <- match(d$dimnames$Terms[d$j], terms)
+  ok <- !is.na(j)
+  x  <- if (binary) rep(1, sum(ok)) else d$v[ok]
+  sparseMatrix(i = d$i[ok], j = j[ok], x = x,
+               dims = c(d$nrow, length(terms)),
+               dimnames = list(d$dimnames$Docs, terms))
+}
+
+dtm_test <- DocumentTermMatrix(corp[-idx_train],
+                               control = list(dictionary = vocab,
+                                              wordLengths = c(3, 20)))
+
+counts_train <- to_sparse(dtm_train, vocab)
+counts_test  <- to_sparse(dtm_test,  vocab)
+
+# Binary presence/absence features (good for Naive Bayes and fast for the others)
+X_train <- (counts_train > 0) * 1
+X_test  <- (counts_test  > 0) * 1
+
+cat("Vocabulary size:", length(vocab), "terms\n")
+```
+
+Most frequent stemmed terms by class (training data):
+
+```{r top-terms}
+m <- as.matrix(dtm_train)
+top_by_class <- function(cls, n = 15) {
+  sort(colSums(m[y_train == cls, ]), decreasing = TRUE)[1:n]
+}
+
+top_terms <- bind_rows(
+  tibble(term = names(top_by_class("spam")), count = top_by_class("spam"), label = "spam"),
+  tibble(term = names(top_by_class("ham")),  count = top_by_class("ham"),  label = "ham")
+)
+
+ggplot(top_terms, aes(reorder(term, count), count, fill = label)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  facet_wrap(~label, scales = "free") +
+  labs(x = NULL, y = "Total occurrences", title = "Most frequent terms by class")
+```
+
+# Models
+
+## Naive Bayes
+
+```{r nb}
+to_factor_df <- function(x) {
+  df <- as.data.frame(as.matrix(x))
+  df[] <- lapply(df, function(col) factor(col, levels = c(0, 1)))
+  df
+}
+
+nb_fit  <- naiveBayes(to_factor_df(X_train), y_train, laplace = 1)
+nb_pred <- predict(nb_fit, to_factor_df(X_test))
+nb_cm   <- confusionMatrix(nb_pred, y_test, positive = "spam")
+nb_cm
+```
+
+## Regularized logistic regression (lasso)
+
+Cross-validation on the **training** data picks the penalty strength.
+
+```{r glmnet}
+cv_fit <- cv.glmnet(X_train, y_train, family = "binomial",
+                    alpha = 1, type.measure = "class", nfolds = 5,
+                    keep = TRUE)   # keep = TRUE stores out-of-fold predictions (used in section 9.4)
+plot(cv_fit)
+
+glm_prob <- predict(cv_fit, X_test, s = "lambda.min", type = "response")[, 1]
+glm_pred <- factor(ifelse(glm_prob > 0.5, "spam", "ham"), levels = c("ham", "spam"))
+glm_cm   <- confusionMatrix(glm_pred, y_test, positive = "spam")
+glm_cm
+```
+
+Terms the lasso found most predictive:
+
+```{r coefs}
+co <- coef(cv_fit, s = "lambda.min")
+coef_df <- tibble(term = rownames(co), beta = as.numeric(co)) %>%
+  filter(term != "(Intercept)", beta != 0) %>%
+  arrange(desc(abs(beta)))
+
+bind_rows(head(filter(coef_df, beta > 0), 12) %>% mutate(direction = "toward spam"),
+          head(filter(coef_df, beta < 0), 12) %>% mutate(direction = "toward ham")) %>%
+  ggplot(aes(reorder(term, beta), beta, fill = direction)) +
+  geom_col() + coord_flip() +
+  labs(x = NULL, y = "Coefficient", fill = NULL,
+       title = "Strongest lasso coefficients")
+```
+
+## Linear support vector machine
+
+```{r svm}
+svm_fit  <- svm(x = X_train, y = y_train, kernel = "linear",
+                cost = 1, scale = FALSE)
+svm_pred <- predict(svm_fit, X_test)
+svm_cm   <- confusionMatrix(svm_pred, y_test, positive = "spam")
+svm_cm
+```
+
+# Model comparison
+
+```{r compare}
+get_metrics <- function(cm, name) {
+  tibble(
+    model       = name,
+    accuracy    = unname(cm$overall["Accuracy"]),
+    sensitivity = unname(cm$byClass["Sensitivity"]),   # spam caught
+    specificity = unname(cm$byClass["Specificity"]),   # ham kept
+    precision   = unname(cm$byClass["Pos Pred Value"]),
+    f1          = unname(cm$byClass["F1"])
+  )
+}
+
+results <- bind_rows(
+  get_metrics(nb_cm,  "Naive Bayes"),
+  get_metrics(glm_cm, "Lasso logistic"),
+  get_metrics(svm_cm, "Linear SVM")
+)
+
+knitr::kable(results, digits = 4)
+```
+
+```{r compare-plot}
+results %>%
+  tidyr::pivot_longer(-model, names_to = "metric", values_to = "value") %>%
+  ggplot(aes(metric, value, fill = model)) +
+  geom_col(position = "dodge") +
+  coord_cartesian(ylim = c(0.5, 1)) +
+  labs(x = NULL, y = NULL, fill = NULL, title = "Held-out test performance")
+```
+
+In a spam filter the two error types are not equally costly: a **false
+positive** (real e-mail sent to spam) is usually worse than a **false negative**
+(spam in the inbox). Specificity and precision therefore deserve extra weight
+when picking a final model.
+
+```{r best}
+best_name <- results %>% arrange(desc(f1)) %>% slice(1) %>% pull(model)
+best_name
+```
+
+# Extensions
+
+The baseline uses binary unigram features. This section tests four ideas for
+improving on it. Every choice (IDF weights, vocabulary, threshold) is learned
+from the **training** set only, and the test set is used once for scoring.
+
+```{r ext-helpers}
+cm_at <- function(p, thr = 0.5) {
+  confusionMatrix(factor(ifelse(p > thr, "spam", "ham"), levels = c("ham", "spam")),
+                  y_test, positive = "spam")
+}
+acc_at <- function(p, thr = 0.5) round(unname(cm_at(p, thr)$overall["Accuracy"]), 4)
+
+nb_prob  <- predict(nb_fit, to_factor_df(X_test), type = "raw")[, "spam"]
+glm_prob <- as.numeric(glm_prob)
+
+probs <- list("Naive Bayes" = nb_prob, "Lasso (binary)" = glm_prob)
+```
+
+## TF-IDF weighting
+
+Words that appear in almost every message carry little information; TF-IDF
+down-weights them and up-weights distinctive terms. Counts get a log
+transform, are multiplied by inverse document frequency (computed on training
+documents only), and each row is scaled to unit length.
+
+```{r tfidf}
+idf <- log(nrow(counts_train) / (1 + colSums(counts_train > 0))) + 1
+
+to_tfidf <- function(cnt) {
+  m <- log1p(cnt) %*% Diagonal(x = idf)
+  nr <- sqrt(rowSums(m^2)); nr[nr == 0] <- 1
+  out <- Diagonal(x = 1 / nr) %*% m
+  colnames(out) <- colnames(cnt)
+  out
+}
+
+T_train <- to_tfidf(counts_train)
+T_test  <- to_tfidf(counts_test)
+
+cv_tfidf <- cv.glmnet(T_train, y_train, family = "binomial",
+                      alpha = 1, type.measure = "class", nfolds = 5)
+probs[["Lasso (TF-IDF)"]] <-
+  predict(cv_tfidf, T_test, s = "lambda.min", type = "response")[, 1]
+acc_at(probs[["Lasso (TF-IDF)"]])
+```
+
+## Bigrams
+
+Two-word phrases such as "click here" or "free money" can be stronger signals
+than either word alone. A small base-R tokenizer produces unigrams plus
+bigrams (no Java or RWeka dependency). As before, the vocabulary comes from the
+training documents only.
+
+```{r bigrams}
+bigram_tokenizer <- function(x) {
+  w <- unlist(strsplit(as.character(x), " +"))
+  w <- w[nchar(w) >= 2]
+  if (length(w) < 2) return(w)
+  c(w, paste(w[-length(w)], w[-1]))
+}
+
+dtm_bi_train <- DocumentTermMatrix(corp[idx_train],
+                                   control = list(tokenize = bigram_tokenizer,
+                                                  wordLengths = c(3, Inf)))
+dtm_bi_train <- removeSparseTerms(dtm_bi_train, 0.995)
+vocab_bi <- Terms(dtm_bi_train)
+
+X_bi_train <- to_sparse(dtm_bi_train, vocab_bi, binary = TRUE)
+X_bi_test  <- to_sparse(
+  DocumentTermMatrix(corp[-idx_train],
+                     control = list(tokenize = bigram_tokenizer,
+                                    dictionary = vocab_bi,
+                                    wordLengths = c(3, Inf))),
+  vocab_bi, binary = TRUE)
+
+cat("Unigram features:", length(vocab),
+    "| Unigram + bigram features:", length(vocab_bi), "\n")
+
+cv_bi <- cv.glmnet(X_bi_train, y_train, family = "binomial",
+                   alpha = 1, type.measure = "class", nfolds = 5)
+probs[["Lasso (uni+bigrams)"]] <-
+  predict(cv_bi, X_bi_test, s = "lambda.min", type = "response")[, 1]
+acc_at(probs[["Lasso (uni+bigrams)"]])
+```
+
+## Random forest
+
+A tree ensemble can capture interactions between words that a linear model
+cannot. `ranger` is a fast random forest implementation.
+
+```{r rf}
+rf_fit <- ranger(x = as.matrix(X_train), y = y_train,
+                 num.trees = 500, probability = TRUE,
+                 importance = "impurity", seed = 612)
+
+probs[["Random forest"]] <-
+  predict(rf_fit, as.matrix(X_test))$predictions[, "spam"]
+acc_at(probs[["Random forest"]])
+```
+
+```{r rf-importance}
+tibble(term = names(rf_fit$variable.importance),
+       importance = rf_fit$variable.importance) %>%
+  slice_max(importance, n = 15) %>%
+  ggplot(aes(reorder(term, importance), importance)) +
+  geom_col() + coord_flip() +
+  labs(x = NULL, y = "Impurity importance", title = "Random forest: top terms")
+```
+
+## Tuning the decision threshold
+
+By default a message is called spam when P(spam) > 0.5. Because a false
+positive (lost real e-mail) costs more than a false negative, the threshold can
+be raised. To avoid peeking at the test set, it is chosen using the
+**out-of-fold** predictions that cross-validation produced on the training
+data: the lowest threshold that keeps the ham false-positive rate at or below
+0.5%. If no threshold on the grid reaches that, the target is relaxed to 1% and
+then 2%, and the target actually used is reported.
+
+```{r threshold}
+k   <- which(cv_fit$lambda == cv_fit$lambda.min)
+oof <- plogis(cv_fit$fit.preval[, k])      # out-of-fold P(spam) on training data
+
+thr_grid <- seq(0.05, 0.995, by = 0.005)
+oof_fpr  <- sapply(thr_grid, function(t) mean(oof[y_train == "ham"]  > t))
+oof_tpr  <- sapply(thr_grid, function(t) mean(oof[y_train == "spam"] > t))
+
+targets <- c(0.005, 0.01, 0.02)
+pick <- function(target) {
+  ok <- thr_grid[oof_fpr <= target]
+  if (length(ok)) min(ok) else NA_real_
+}
+thr_tbl <- tibble(target_fpr = targets, threshold = sapply(targets, pick))
+thr_tbl
+
+used <- which(!is.na(thr_tbl$threshold))[1]
+thr  <- if (is.na(used)) 0.5 else thr_tbl$threshold[used]
+fpr_target_used <- if (is.na(used)) NA_real_ else thr_tbl$target_fpr[used]
+cat("Chosen threshold:", thr, "(target ham FPR:", fpr_target_used, ")\n")
+
+tibble(threshold = thr_grid, `ham flagged as spam` = oof_fpr,
+       `spam caught` = oof_tpr) %>%
+  pivot_longer(-threshold) %>%
+  ggplot(aes(threshold, value, colour = name)) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = thr, linetype = "dashed") +
+  labs(x = "Threshold", y = "Rate (training, out-of-fold)", colour = NULL,
+       title = "Threshold trade-off for the lasso model")
+```
+
+## Everything side by side
+
+```{r ext-compare}
+all_cms <- lapply(probs, cm_at)
+all_cms[["Lasso (binary), tuned threshold"]] <- cm_at(probs[["Lasso (binary)"]], thr)
+
+# One tibble per model, SVM first, then bound together in a single call
+metric_rows <- c(
+  list(get_metrics(svm_cm, "Linear SVM")),
+  Map(get_metrics, all_cms, names(all_cms))
+)
+ext_results <- bind_rows(metric_rows)
+
+# AUC uses the probabilities, so the SVM (no probabilities) gets NA.
+# The tuned-threshold row shares the lasso AUC: changing the cutoff does not
+# change how well the model ranks messages.
+get_auc <- function(p) {
+  as.numeric(pROC::auc(pROC::roc(y_test, p, levels = c("ham", "spam"),
+                                 direction = "<", quiet = TRUE)))
+}
+
+ext_results$auc <- c(
+  NA_real_,
+  sapply(names(all_cms), function(n) {
+    p <- if (n %in% names(probs)) probs[[n]] else probs[["Lasso (binary)"]]
+    get_auc(p)
+  })
+)
+
+ext_results <- ext_results %>% arrange(desc(f1))
+
+knitr::kable(ext_results, digits = 4)
+```
+
+```{r roc-plot}
+roc_list <- lapply(probs, function(p)
+  roc(y_test, p, levels = c("ham", "spam"), direction = "<", quiet = TRUE))
+
+ggroc(roc_list, linewidth = 0.9) +
+  labs(colour = NULL, title = "ROC curves on the held-out test set") +
+  theme_minimal()
+```
+
+With a test set this small, differences in the third decimal place are within
+noise. A few extra misclassified e-mails can change a ranking. Treat close
+results as ties, and prefer the simpler model when it is as good.
+
+# Classifying new documents
+
+To score new e-mails, they have to go through exactly the same cleaning steps
+and be mapped onto the **training vocabulary**. Terms not in that vocabulary
+are ignored, and vocabulary terms missing from the new text are set to 0.
+
+```{r predict-fn}
+predict_emails <- function(texts, model = c("glmnet", "bigram", "svm", "nb"),
+                           threshold = 0.5) {
+  model <- match.arg(model)
+  new_corp <- clean_corpus(texts)
+
+  if (model == "bigram") {
+    Xn <- to_sparse(
+      DocumentTermMatrix(new_corp,
+                         control = list(tokenize = bigram_tokenizer,
+                                        dictionary = vocab_bi,
+                                        wordLengths = c(3, Inf))),
+      vocab_bi, binary = TRUE)
+  } else {
+    Xn <- to_sparse(
+      DocumentTermMatrix(new_corp,
+                         control = list(dictionary = vocab,
+                                        wordLengths = c(3, 20))),
+      vocab, binary = TRUE)
+  }
+
+  pred <- switch(model,
+    glmnet = {
+      p <- predict(cv_fit, Xn, s = "lambda.min", type = "response")[, 1]
+      tibble(prob_spam = unname(p), class = ifelse(p > threshold, "spam", "ham"))
+    },
+    bigram = {
+      p <- predict(cv_bi, Xn, s = "lambda.min", type = "response")[, 1]
+      tibble(prob_spam = unname(p), class = ifelse(p > threshold, "spam", "ham"))
+    },
+    svm = tibble(prob_spam = NA_real_,
+                 class = as.character(predict(svm_fit, Xn))),
+    nb = {
+      p <- predict(nb_fit, to_factor_df(Xn), type = "raw")[, "spam"]
+      tibble(prob_spam = unname(p), class = ifelse(p > threshold, "spam", "ham"))
+    }
+  )
+  pred
+}
+```
+
+## Hand-written examples
+
+```{r new-docs}
+new_docs <- c(
+  "URGENT!!! You have WON a FREE $1,000,000 prize. Click http://claim-now.example to collect your money today. Limited time offer, act now!",
+  "Hi team, attached are the notes from this morning's meeting. Can we move the project review to Thursday at 2pm? Thanks, Dana",
+  "Buy cheap meds online, no prescription needed. Lowest prices guaranteed, order now and save 80%.",
+  "Reminder: your library book is due next Tuesday. You can renew it online or at the front desk."
+)
+
+predict_emails(new_docs, "glmnet") %>%
+  mutate(text = str_trunc(new_docs, 70)) %>%
+  select(text, prob_spam, class) %>%
+  knitr::kable(digits = 3)
+```
+
+## A second, independent test set
+
+The held-out 20% comes from the same three archives as the training data, so
+it is a fairly friendly test. For a tougher check, 200 ham and 200 spam
+messages are sampled from two *other* SpamAssassin archives (`easy_ham` and
+`spam`) that were never used for training, tuning or model selection.
+Messages whose text exactly matches a training or test message are removed so
+that the same e-mail is not scored twice.
+
+```{r second-set}
+extra <- tibble::tribble(
+  ~file,                        ~label,  ~folder,
+  "20030228_easy_ham.tar.bz2",  "ham",   "easy_ham",
+  "20030228_spam.tar.bz2",      "spam",  "spam"
+)
+
+for (i in seq_len(nrow(extra))) {
+  dest <- file.path("data", extra$file[i])
+  if (!file.exists(dest)) {
+    download.file(paste0(base_url, extra$file[i]), dest, mode = "wb", quiet = TRUE)
+  }
+  if (!dir.exists(file.path("data", extra$folder[i]))) {
+    untar(dest, exdir = "data")
+  }
+}
+
+set.seed(612)
+new_set <- lapply(seq_len(nrow(extra)), function(i) {
+  files <- list.files(file.path("data", extra$folder[i]), full.names = TRUE)
+  files <- files[basename(files) != "cmds"]
+  files <- sample(files, min(200, length(files)))
+  bind_rows(lapply(files, read_email)) %>%
+    mutate(label = extra$label[i], file = basename(files))
+}) %>%
+  bind_rows() %>%
+  mutate(text = paste(subject, body)) %>%
+  filter(nchar(str_squish(text)) > 0,
+         !text %in% emails$text) %>%      # drop exact copies of training/test mail
+  distinct(text, .keep_all = TRUE)
+
+new_truth <- factor(new_set$label, levels = c("ham", "spam"))
+table(new_truth)
+```
+
+```{r second-score}
+p_uni <- predict_emails(new_set$text, "glmnet")$prob_spam
+p_bi  <- predict_emails(new_set$text, "bigram")$prob_spam
+
+cm_new <- function(p, thr = 0.5) {
+  confusionMatrix(factor(ifelse(p > thr, "spam", "ham"), levels = c("ham", "spam")),
+                  new_truth, positive = "spam")
+}
+
+second_results <- bind_rows(
+  get_metrics(cm_new(p_uni),      "Lasso (binary)"),
+  get_metrics(cm_new(p_uni, thr), "Lasso (binary), tuned threshold"),
+  get_metrics(cm_new(p_bi),       "Lasso (uni+bigrams)")
+)
+
+knitr::kable(second_results, digits = 4)
+cm_new(p_uni)
+```
+
+Held-out test set versus the second set, for the same models:
+
+```{r second-vs-heldout}
+bind_rows(
+  ext_results %>%
+    filter(model %in% second_results$model) %>%
+    select(model, accuracy, sensitivity, specificity, f1) %>%
+    mutate(set = "held-out 20%"),
+  second_results %>%
+    select(model, accuracy, sensitivity, specificity, f1) %>%
+    mutate(set = "second set")
+) %>%
+  arrange(model, set) %>%
+  knitr::kable(digits = 4)
+```
+
+Messages the baseline lasso got wrong on the second set:
+
+```{r second-errors}
+new_set %>%
+  mutate(pred = ifelse(p_uni > 0.5, "spam", "ham"), prob_spam = round(p_uni, 3)) %>%
+  filter(pred != label) %>%
+  transmute(label, pred, prob_spam, subject = str_trunc(subject, 60)) %>%
+  head(15)
+```
+
+# Discussion
+
+```{r summary-numbers, include=FALSE}
+pct <- function(x) sprintf("%.1f%%", 100 * x)
+best_ext   <- ext_results[1, ]
+base_row   <- ext_results %>% filter(model == "Lasso (binary)")
+second_row <- second_results %>% filter(model == "Lasso (binary)")
+```
+
+The best model according to F1 was the linear SVM on the held-out test set with 97.7% accuracy, catching 97.5% of spam and keeping 97.9% of ham. The baseline lasso got 96.9%. The gaps are so small that I consider the top models tied rather than ranked. On the second test set of 400 messages from archives never seen in training, the baseline lasso got 93.2% accuracy, catching 92.9% of spam and keeping 93.5% of ham.  This dip of around four points suggests the held-out score was a little optimistic because messages in the same archive are similar in style and sender. A simple bag of words does well since spam has a unique vocabulary of money, offers, urgency, and URLs, and the lasso coefficients and random forest importances tell us which terms are driving the decisions. Most of the second-set false positives were mailing-list posts about spam filtering itself (such as [Spambayes] and [SAtalk]), which contain spam-like words, so the model is partially fooled by topic. We selected the cost-sensitive threshold of 0.955 using out-of-fold training predictions, not the test set. It protected ham (99.1% on the held-out set, 100% on the second set) but at a high cost in spam detection (spam caught dropped to 75% and 60%). That's a trade-off. It's not an improvement. The major limitation is that the corpus is from 2002-2003, so modern spam (image-only messages, polished phishing, obfuscated words, etc.) will behave differently, and real-world accuracy will likely be lower. I also ignored header features like sender domain, and near-duplicate messages (the same campaign with small changes) may remain in the second set and flatten the score. In future work, we might add header features, character n-grams to catch obfuscated words, and cross-validation tuning of the SVM cost and the forest's mtry.
+
+```{r errors}
+# Held-out test-set ham that the baseline lasso model flagged as spam
+test_df <- emails[-idx_train, ] %>%
+  mutate(pred = glm_pred, prob_spam = glm_prob)
+
+test_df %>%
+  filter(label == "ham", pred == "spam") %>%
+  transmute(source, subject = str_trunc(subject, 60), prob_spam = round(prob_spam, 3)) %>%
+  head(10)
+```
+
+# Reproducibility
+
+```{r session}
+sessionInfo()
+```
+
+**Source of the data:** Apache SpamAssassin Project, public mail corpus,
+<https://spamassassin.apache.org/old/publiccorpus/>.
