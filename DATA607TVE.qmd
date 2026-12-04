@@ -1,0 +1,231 @@
+---
+title: 'Extending the N64 Genre Analysis: Sales and Regional Differences'
+author: "Samantha Mesa"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## What are I'M adding?
+
+The original tutorial counted Nintendo 64 records by genre. A count tells us how many game records exist in each genre, but not how well those games sold. This extension adds two questions:
+
+1. **Does the genre with the most records also have the most sales?** using `group_by()`, `summarise()`, `mutate()`, and `arrange()`.
+2. **Does genre popularity differ by region?** using `pivot_longer()` to reshape the regional sales columns, then compare regions with `facet_wrap()`.
+
+As in the original, the results describe only the games in this dataset. They are not a complete picture of the N64 library or of all N64 sales.
+
+```{r load}
+library(tidyverse)
+
+games <- read_csv(
+  "https://zenodo.org/records/5898311/files/vgsales.csv?download=1",
+  show_col_types = FALSE
+)
+
+n64_games <- games %>%
+  filter(Platform == "N64")
+```
+
+This analysis uses the sales columns, so let's confirm they exist and check for missing values before relying on them. Note that `NA_Sales` means **North America** sales, not missing values.
+
+```{r check}
+n64_games %>%
+  select(Name, Genre, NA_Sales, EU_Sales, JP_Sales, Other_Sales, Global_Sales) %>%
+  head(8)
+
+# Count missing values in each sales column
+n64_games %>%
+  summarise(across(ends_with("Sales"), ~ sum(is.na(.x))))
+```
+
+If any of the counts above are not zero, add `na.rm = TRUE` where noted in the code below.
+
+## 1. Do record counts match sales? (`group_by()` and `summarise()`)
+
+`group_by(Genre)` splits the N64 rows into one group per genre, and `summarise()` calculates one row of statistics for each group. We calculate three measures:
+
+- `records`: the number of records, which matches the original tutorial's count
+- `total_sales`: the sum of global sales for the genre (millions of copies)
+- `median_sales`: the typical sales for a single record in the genre
+
+The mean can be pulled up by a few blockbusters, so the median helps show whether a genre's sales are spread evenly or concentrated in a few titles.
+
+```{r sales-by-genre}
+sales_by_genre <- n64_games %>%
+  group_by(Genre) %>%
+  summarise(
+    records      = n(),
+    total_sales  = sum(Global_Sales, na.rm = TRUE),
+    median_sales = median(Global_Sales, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(total_sales))
+
+sales_by_genre
+```
+
+### Compare the rankings with `mutate()`
+
+`mutate()` adds new columns. Here we use `min_rank(desc(...))` to rank each genre by record count and by total sales, then calculate how far apart the two ranks are. A positive `rank_gap` means the genre ranks better in sales than in record count.
+
+```{r rank-compare}
+rank_compare <- sales_by_genre %>%
+  mutate(
+    rank_by_records = min_rank(desc(records)),
+    rank_by_sales   = min_rank(desc(total_sales)),
+    rank_gap        = rank_by_records - rank_by_sales,
+    sales_per_record = total_sales / records
+  ) %>%
+  arrange(rank_by_sales)
+
+rank_compare
+```
+
+`sales_per_record` is the average sales for each record in the genre. It shows which genres sell more per game, regardless of how many games there are.
+
+### Visualize records and sales side by side
+
+To compare the two measures on one chart, we reshape the table into long format first. This uses `pivot_longer()`, which is explained in more detail in the next section. We convert each measure to a **share of its own total** so that counts and millions of copies can be compared on the same scale.
+
+```{r plot-shares}
+share_long <- sales_by_genre %>%
+  mutate(
+    `Share of records` = records / sum(records),
+    `Share of sales`   = total_sales / sum(total_sales)
+  ) %>%
+  select(Genre, `Share of records`, `Share of sales`) %>%
+  pivot_longer(
+    cols      = c(`Share of records`, `Share of sales`),
+    names_to  = "measure",
+    values_to = "share"
+  )
+
+ggplot(share_long, aes(x = fct_reorder(Genre, share, .fun = max),
+                       y = share, fill = measure)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "N64 Genres: Share of Records vs. Share of Sales",
+    subtitle = "Where the bars differ, record count and sales tell different stories",
+    x = "Genre",
+    y = "Share of total",
+    fill = NULL
+  ) +
+  theme_minimal()
+```
+
+When the "Share of sales" bar is longer than the "Share of records" bar, the genre sold more than its number of records would suggest.
+
+## 2. Does genre popularity differ by region? (`pivot_longer()`)
+
+The dataset stores each region's sales in a separate column: `NA_Sales` (North America), `EU_Sales` (Europe), `JP_Sales` (Japan), and `Other_Sales`. This is **wide** format, with one row per game. ggplot2 works best with **long** format, where one column holds the region and another holds the sales value.
+
+`pivot_longer()` makes that change. `cols` names the columns to stack, `names_to` names the new column for the old column names, and `values_to` names the new column for the values.
+
+```{r pivot}
+regional_long <- n64_games %>%
+  select(Name, Genre, NA_Sales, EU_Sales, JP_Sales, Other_Sales) %>%
+  pivot_longer(
+    cols      = c(NA_Sales, EU_Sales, JP_Sales, Other_Sales),
+    names_to  = "region",
+    values_to = "sales"
+  ) %>%
+  mutate(region = str_remove(region, "_Sales"))
+
+regional_long %>% head(8)
+```
+
+Each game now appears in four rows, one for each region. `str_remove()` strips the `_Sales` suffix so the region labels are cleaner. We can check the reshape worked by comparing the row counts: the long table should have four times as many rows as the wide one.
+
+```{r pivot-check}
+data.frame(
+  table          = c("Wide (one row per game)", "Long (one row per game and region)"),
+  number_of_rows = c(nrow(n64_games), nrow(regional_long))
+)
+```
+
+### Total sales by genre and region
+
+Now we can group by both genre and region and add up the sales.
+
+```{r region-genre}
+region_genre <- regional_long %>%
+  group_by(region, Genre) %>%
+  summarise(total_sales = sum(sales, na.rm = TRUE), .groups = "drop")
+
+region_genre %>%
+  arrange(region, desc(total_sales)) %>%
+  head(12)
+```
+
+### Compare regions with `facet_wrap()`
+
+`facet_wrap(~ region)` draws a separate panel for each region. Using `scales = "free_x"` lets each panel use its own axis, because the regions differ a lot in total sales and a shared axis would make the smaller regions hard to read. Keep in mind that this means bar lengths should be compared **within** a panel, not across panels.
+
+```{r plot-regions, fig.height = 7}
+ggplot(region_genre, aes(x = fct_reorder(Genre, total_sales, .fun = sum),
+                         y = total_sales)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  facet_wrap(~ region, scales = "free_x") +
+  labs(
+    title = "N64 Sales by Genre and Region",
+    subtitle = "Each panel has its own scale; compare genre order within a panel",
+    x = "Genre",
+    y = "Sales (millions of copies)"
+  ) +
+  theme_minimal()
+```
+
+### Genre share within each region
+
+Because the regions sell very different amounts, a fairer comparison is each genre's **share** of its own region's total. We use `group_by(region)` with `mutate()` so the share is calculated within each region.
+
+```{r region-share}
+region_share <- region_genre %>%
+  group_by(region) %>%
+  mutate(share = total_sales / sum(total_sales)) %>%
+  ungroup()
+
+ggplot(region_share, aes(x = fct_reorder(Genre, share, .fun = mean),
+                         y = share, fill = region)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Share of Each Region's N64 Sales by Genre",
+    x = "Genre",
+    y = "Share of the region's total sales",
+    fill = "Region"
+  ) +
+  theme_minimal()
+```
+
+A genre with a noticeably larger bar in one region than in the others is relatively more popular there.
+
+We can also pull out the leading genre in each region with `slice_max()`.
+
+```{r top-genre}
+region_share %>%
+  group_by(region) %>%
+  slice_max(share, n = 1) %>%
+  ungroup() %>%
+  select(region, Genre, total_sales, share)
+```
+
+## Takeaway
+
+Record counts and sales answer different questions:
+
+- `group_by()` and `summarise()` turned records into sales totals, and `mutate()` with `min_rank()` showed where the two rankings agree or disagree.
+- `pivot_longer()` reshaped four regional columns into one, which made it possible to group by region and draw `facet_wrap()` panels.
+- Converting to shares with `mutate()` allowed fair comparisons between groups of very different sizes.
+
+As in the original tutorial, these results describe only the games in this historical sales dataset. The sales figures are estimates, and the dataset does not include every N64 release, so the findings should not be read as a complete account of the N64 market.
+
+**Data source:** Smith, Gregory. *Video Games Sales* (2022), Zenodo. <https://doi.org/10.5281/zenodo.5898311>.
